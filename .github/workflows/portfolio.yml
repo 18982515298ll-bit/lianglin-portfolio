@@ -52,4 +52,11 @@ jobs:
             git commit -m "Update public portfolio from the published catalog"
             git push origin HEAD:gh-pages
           fi
-          gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds"
+          # Some pushes already start a build. Only request one when missing.
+          sleep 6
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/pages/builds/latest" --jq '[.commit,.status] | join(" ")' || true)
+          sha=$(git rev-parse HEAD)
+          case "$latest" in
+            "$sha built"|"$sha building"|"$sha queued") echo "Pages has this revision" ;;
+            *) gh api --method POST "repos/$GITHUB_REPOSITORY/pages/builds" ;;
+          esac
