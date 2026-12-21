@@ -1,76 +1,87 @@
-"""Mirror only published work. No administrator credentials or private requests."""
-import concurrent.futures, hashlib, json, os, pathlib, re, shutil, time, urllib.request
+"""Refresh the static site from the unauthenticated public catalog."""
+import concurrent.futures, hashlib, json, os, pathlib, re, sys, time, urllib.request
 
 source = 'https://lianglin-portfolio.vercel.app'
 pages = 'https://18982515298ll-bit.github.io/lianglin-portfolio/'
-template = pathlib.Path('template')
 site = pathlib.Path('site')
 marker = '<script id="published" type="application/json">'
+extensions = {'image/jpeg':'jpg','image/webp':'webp','image/png':'png','image/gif':'gif',
+              'image/avif':'avif','application/pdf':'pdf','video/mp4':'mp4','video/webm':'webm'}
+
 def fetch(url):
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(url, timeout=60) as response:
+            with urllib.request.urlopen(url, timeout=90) as response:
+                if not response.url.startswith(('https://lianglin-portfolio.vercel.app/',pages)):
+                    raise ValueError('Unexpected redirect')
                 return response.read()
         except OSError:
             if attempt == 2: raise
             time.sleep(2**attempt)
 
 def catalog():
-    data = json.loads(fetch(source+'/api/catalog'))
+    data = json.loads(fetch(source+'/api/works'))
     if data.get('admin') is not False or not isinstance(data.get('items'), list):
         raise ValueError('Public catalog unavailable')
     if not all(item['live'] is True for item in data['items']):
         raise ValueError('Unexpected draft')
     return data['items']
 
-def encode(items):
-    return json.dumps(items, ensure_ascii=False, separators=(',',':')).replace('<',r'\u003c')
+def encode(value):
+    return json.dumps(value, ensure_ascii=False, separators=(',',':')).replace('<',r'\u003c')
 
-def urls(items):
+def version(items):
+    return hashlib.sha256(encode(items).encode()).hexdigest()
+
+def paths(items):
+    assets = {}
     for item in items:
         for file in item['files'] + ([item['cover']] if item.get('cover') else []):
-            yield file['url']
-            if file.get('poster'): yield file['poster']
+            for key,kind in [('url',file['type']),('poster','image/jpeg')]:
+                url=file.get(key)
+                if not url: continue
+                if re.fullmatch(r'/api/media/[a-f0-9-]{36}',url):
+                    name = url.split('/')[-1]+'.'+extensions[kind]
+                elif re.fullmatch(r'/(?:[0-9]+\.webp|form\.mp4)',url):
+                    name = url[1:]
+                else:
+                    raise ValueError('Unsupported asset path')
+                assets[url]='works/'+name
+    return assets
 
-def build():
-    html = (template/'index.html').read_text()
-    if marker not in html: return False
+def update():
+    html=(site/'index.html').read_text()
+    before,after=html.split(marker,1)
     items = catalog()
-    serialized = encode(items)
-    tag = hashlib.sha256(serialized.encode()).hexdigest()
-    if os.getenv('EVENT') == 'schedule':
-        try:
-            if fetch(pages+'version.txt?t='+str(int(time.time()))).decode().strip() == tag:
-                return False
-        except OSError:
-            pass
-    site.mkdir()
-    (site/'works').mkdir()
-    for filename in ('portfolio.js','portfolio.css','globalping-check.txt'):
-        shutil.copyfile(template/filename,site/filename)
-    shutil.copytree(template/'media', site/'media')
+    assets = paths(items)
+    (site/'works').mkdir(exist_ok=True)
     def copy(url):
-        if not re.fullmatch(r'/(?:api/media/[a-f0-9-]{36}|[0-9]+\.webp|form\.mp4)',url):
-            raise ValueError('Unsupported media path')
-        dest = site/'works'/url.rsplit('/',1)[-1]
-        local = template/'works'/dest.name
-        if local.is_file():
-            shutil.copyfile(local,dest)
-        else:
-            content = fetch(source+url)
-            if not content: raise ValueError('Empty media')
-            dest.write_bytes(content)
+        dest = site/assets[url]
+        if dest.is_file() and dest.stat().st_size: return
+        content = fetch(source+url)
+        if not content or content.lstrip()[:20].lower().startswith((b'<!doctype',b'<html')):
+            raise ValueError('Media unavailable')
+        dest.write_bytes(content)
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
-        list(pool.map(copy,set(urls(items))))
+        list(pool.map(copy,assets))
     if items != catalog(): raise RuntimeError('Catalog changed, keeping previous publication')
-    before,after = html.split(marker,1)
-    (site/'index.html').write_text(before+marker+serialized+'</script>'+after.split('</script>',1)[1])
-    (site/'version.txt').write_text(tag+'\n')
-    print('Public projects:',len(items))
-    return True
+    for file in (site/'works').iterdir():
+        if file.is_file() and file.relative_to(site).as_posix() not in assets.values():
+            file.unlink()
+    data=encode({'items':items,'assets':assets})
+    (site/'index.html').write_text(before+marker+data+'</script>'+after.split('</script>',1)[1])
+    (site/'version.txt').write_text(version(items)+'\n')
+    print('Published projects:',len(items),'Media:',len(assets))
 
-if __name__ == '__main__':
-    result = build()
-    if 'GITHUB_OUTPUT' in os.environ:
+if __name__=='__main__':
+    if sys.argv[1]=='check':
+        latest=version(catalog())
+        try:
+            changed=fetch(pages+'version.txt?t='+str(int(time.time()))).decode().strip()!=latest
+        except OSError:
+            changed=True
+        print('Refresh needed:',changed)
         with open(os.environ['GITHUB_OUTPUT'],'a') as stream:
-            print('publish='+str(result).lower(),file=stream)
+            print('changed='+str(changed).lower(),file=stream)
+    elif sys.argv[1]=='update':
+        update()
