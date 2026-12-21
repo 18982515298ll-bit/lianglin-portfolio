@@ -1,0 +1,49 @@
+name: Sync published portfolio
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,17,27,37,47,57 * * * *'
+  push:
+    branches: [main, gh-pages]
+permissions:
+  contents: read
+concurrency:
+  group: public-portfolio
+  cancel-in-progress: false
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      publish: ${{ steps.sync.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: template
+          persist-credentials: false
+      - id: sync
+        env:
+          EVENT: ${{ github.event_name }}
+        run: python3 mirror.py
+      - uses: actions/upload-pages-artifact@v3
+        if: steps.sync.outputs.publish == 'true'
+        with:
+          path: site
+  publish:
+    needs: mirror
+    if: needs.mirror.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
